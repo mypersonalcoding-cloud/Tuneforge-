@@ -209,7 +209,10 @@ const savePlaylist=p=>dbRequest("readwrite","playlists","put",p);
 const deleteTrack=id=>dbRequest("readwrite","tracks","delete",id);
 const deletePlaylist=id=>dbRequest("readwrite","playlists","delete",id);
 const getAll=store=>dbRequest("readonly",store,"getAll");
-async function saveSettings(){await dbRequest("readwrite","settings","put",{key:"recentTracks",value:recentTracks})}
+async function saveSettings(){
+ await dbRequest("readwrite","settings","put",{key:"recentTracks",value:recentTracks});
+ if(currentTrackId) await dbRequest("readwrite","settings","put",{key:"lastTrackId",value:currentTrackId});
+}
 function notify(message){const el=$("toast");el.textContent=message;el.classList.add("show");clearTimeout(toastTimer);toastTimer=setTimeout(()=>el.classList.remove("show"),2300)}
 function dialog({title="TuneForge",message="",fields=[],actions=[{label:"Close",value:"close",primary:true}]}){
  $("dialogTitle").textContent=title;$("dialogMessage").textContent=message;$("dialogFields").replaceChildren();$("dialogActions").replaceChildren();
@@ -253,34 +256,69 @@ async function songOptions(t){
  const r=await dialog({title:"Song options",message:t.title,actions:[{label:"Add to playlist",value:"playlist",primary:true},{label:"Edit title",value:"title"},{label:"Edit artist",value:"artist"},{label:"Remove song",value:"remove",danger:true},{label:"Cancel",value:"cancel"}]});if(!r)return;
  if(r.action==="playlist"){if(!playlists.length){notify("Create a playlist first.");return}const x=await dialog({title:"Add to playlist",fields:[{name:"id",label:"Choose a playlist",type:"select",options:playlists.map(p=>({value:p.id,label:p.name}))}],actions:[{label:"Cancel",value:"cancel"},{label:"Add song",value:"add",primary:true,submit:true}]});if(x?.action==="add"){const p=playlists.find(p=>p.id===x.values.id);if(p&&!p.trackIds.includes(t.id)){p.trackIds.push(t.id);await savePlaylist(p);renderPlaylists();notify("Added to "+p.name)}else notify("This song is already in that playlist.")}}
  if(r.action==="title"||r.action==="artist"){const key=r.action;const x=await dialog({title:key==="title"?"Edit song title":"Edit artist",fields:[{name:"value",label:key==="title"?"Song title":"Artist",value:t[key],required:true,maxLength:180}],actions:[{label:"Cancel",value:"cancel"},{label:"Save",value:"save",primary:true,submit:true}]});if(x?.action==="save"){t[key]=x.values.value.trim();await saveTrack(t);renderAll();updatePlayer()}}
- if(r.action==="remove"&&await confirmAction("Remove song?",`Remove “${t.title}” from TuneForge?`,"Remove")){await deleteTrack(t.id);for(const p of playlists){p.trackIds=p.trackIds.filter(id=>id!==t.id);await savePlaylist(p)}recentTracks=recentTracks.filter(id=>id!==t.id);await saveSettings();if(currentTrackId===t.id){audio.pause();audio.removeAttribute("src");currentTrackId=null;updatePlayer()}await refresh()}
+ if(r.action==="remove"&&await confirmAction("Remove song?",`Remove “${t.title}” from TuneForge?`,"Remove")){await deleteTrack(t.id);for(const p of playlists){p.trackIds=p.trackIds.filter(id=>id!==t.id);await savePlaylist(p)}recentTracks=recentTracks.filter(id=>id!==t.id);await saveSettings();if(currentTrackId===t.id){audio.pause();audio.removeAttribute("src");currentTrackId=null;await dbRequest("readwrite","settings","put",{key:"lastTrackId",value:null});updatePlaybackUI()}await refresh()}
 }
 async function createPlaylist(){const r=await dialog({title:"New playlist",message:"Give your playlist a name.",fields:[{name:"name",label:"Playlist name",required:true,maxLength:60}],actions:[{label:"Cancel",value:"cancel"},{label:"Create",value:"create",primary:true,submit:true}]});if(r?.action==="create"){const p={id:makeId(),name:r.values.name.trim(),trackIds:[]};playlists.push(p);await savePlaylist(p);renderPlaylists();notify("Playlist created")}}
 function renderAll(){renderHeader();renderPlaylists();renderTracks()}
-async function refresh(){tracks=await getAll("tracks");playlists=await getAll("playlists");const settings=await getAll("settings");const rec=settings.find(x=>x.key==="recentTracks");recentTracks=rec?.value||[];renderAll();if(currentTrackId)updatePlayer()}
+async function refresh(){
+ tracks=await getAll("tracks");
+ playlists=await getAll("playlists");
+ const settings=await getAll("settings");
+ const rec=settings.find(x=>x.key==="recentTracks");
+ const last=settings.find(x=>x.key==="lastTrackId");
+ recentTracks=rec?.value||[];
+ // Restore the selected song's information, without autoplaying on launch.
+ if(!currentTrackId && last?.value && tracks.some(t=>t.id===last.value)) currentTrackId=last.value;
+ renderAll();
+ if(currentTrack()) updatePlayer();
+}
 async function playTrack(id){
- const t=tracks.find(x=>x.id===id);if(!t)return;
+ const t=tracks.find(x=>x.id===id);
+ if(!t)return;
  const storedFile=t.file;
- if(!storedFile||typeof storedFile.size!=="number"||storedFile.size===0){notify("This audio file could not be read from storage. Try importing the song again.");return}
+ if(!storedFile||typeof storedFile.size!=="number"||storedFile.size===0){
+  notify("This audio file could not be read from storage. Your library was kept unchanged.");
+  return;
+ }
  const ext=(storedFile.name||t.title||"").toLowerCase().split(".").pop();
  const mimeByExt={mp3:"audio/mpeg",m4a:"audio/mp4",aac:"audio/aac",wav:"audio/wav",aiff:"audio/aiff",aif:"audio/aiff",caf:"audio/x-caf",ogg:"audio/ogg",oga:"audio/ogg",opus:"audio/opus",flac:"audio/flac"};
  const mime=storedFile.type||mimeByExt[ext]||"application/octet-stream";
- const playableFile=storedFile.type||mime==="application/octet-stream"?storedFile:new Blob([storedFile],{type:mime});
- const nextUrl=URL.createObjectURL(playableFile),oldUrl=audio.dataset.objectUrl;
- currentTrackId=id;audio.pause();audio.src=nextUrl;audio.dataset.objectUrl=nextUrl;audio.load();
+ const playableFile=new Blob([storedFile],{type:mime});
+ const nextUrl=URL.createObjectURL(playableFile);
+ const oldUrl=audio.dataset.objectUrl;
+ audio.pause();
+ audio.removeAttribute("src");
+ audio.load();
+ audio.src=nextUrl;
+ audio.dataset.objectUrl=nextUrl;
+ audio.load();
  try{
   await audio.play();
+  currentTrackId=id;
   if(oldUrl&&oldUrl!==nextUrl)URL.revokeObjectURL(oldUrl);
+  t.plays=(t.plays||0)+1;
+  await saveTrack(t);
+  recentTracks=[id,...recentTracks.filter(x=>x!==id)].slice(0,100);
+  await saveSettings();
+  updatePlayer();
+  renderTracks();
  }catch(err){
-  console.error("TuneForge playback error:",err);
-  if(oldUrl&&oldUrl!==nextUrl)URL.revokeObjectURL(oldUrl);
-  notify("TuneForge couldn't play this file. Try importing that song again as an MP3 or M4A.");
+  console.error("TuneForge playback error:",err,"media error:",audio.error);
+  if(audio.dataset.objectUrl===nextUrl)delete audio.dataset.objectUrl;
+  URL.revokeObjectURL(nextUrl);
+  notify("Playback failed ("+(audio.error?.code||err?.name||"unknown error")+"). Try the song again; your library is safe.");
  }
- t.plays=(t.plays||0)+1;await saveTrack(t);
- recentTracks=[id,...recentTracks.filter(x=>x!==id)].slice(0,100);await saveSettings();updatePlayer();renderTracks()
 }
 function updatePlayer(){const t=currentTrack();if(!t)return;const art=urlFor(t.art);$("playerArt").src=art;$("sheetArt").src=art;$("featureArt").src=art;$("playerTitle").textContent=t.title;$("playerArtist").textContent=t.artist;$("sheetTitle").textContent=t.title;$("sheetArtist").textContent=t.artist;$("featureTitle").textContent=t.title;$("featureArtist").textContent=t.artist;$("sheetFavorite").textContent=t.favorite?"♥":"♡";$("sheetFavorite").classList.toggle("liked",!!t.favorite);$("featurePlay").textContent="Open Player";renderLyrics();if(automaticArtworkTheme)applyArtworkTheme(t)}
-function togglePlay(){if(!currentTrackId){const t=getVisibleTracks()[0]||tracks[0];if(t)playTrack(t.id);return}if(audio.paused)audio.play().catch(()=>{});else audio.pause()}
+function togglePlay(){
+ if(!currentTrackId){const t=getVisibleTracks()[0]||tracks[0];if(t)playTrack(t.id);return}
+ if(audio.paused){
+  audio.play().catch(err=>{
+   console.error("TuneForge resume error:",err,"media error:",audio.error);
+   notify("TuneForge couldn't resume playback ("+(audio.error?.code||err?.name||"unknown error")+"). Tap Play to try again.");
+  });
+ }else audio.pause();
+}
 async function nextTrack(){const list=getVisibleTracks().length?getVisibleTracks():tracks;if(!list.length)return;let i=list.findIndex(t=>t.id===currentTrackId),n;if(shuffle&&list.length>1){do{n=Math.floor(Math.random()*list.length)}while(list[n].id===currentTrackId)}else{n=i+1;if(n>=list.length){if(repeat)n=0;else{audio.pause();return}}}await playTrack(list[n].id)}
 async function previousTrack(){if(audio.currentTime>3){audio.currentTime=0;return}const list=getVisibleTracks().length?getVisibleTracks():tracks;if(!list.length)return;let i=list.findIndex(t=>t.id===currentTrackId);await playTrack(list[(i<=0?list.length-1:i-1)].id)}
 function updatePlaybackUI(){const playing=!audio.paused;$("miniPlay").textContent=playing?"Ⅱ":"▶";$("playButton").textContent=playing?"Ⅱ":"▶";$("miniProgress").style.width=(audio.duration?audio.currentTime/audio.duration*100:0)+"%";$("currentTime").textContent=formatTime(audio.currentTime);$("duration").textContent=formatTime(audio.duration);if(audio.duration&&document.activeElement!==$("progress"))$("progress").value=audio.currentTime/audio.duration*1000}
@@ -319,10 +357,20 @@ $("closeLyrics").onclick=()=>$("lyricsPanel").classList.add("hidden");
 $("importLyrics").onclick=importLyrics;$("karaokeMode").onclick=()=>setLyricsMode("karaoke");$("fullMode").onclick=()=>setLyricsMode("full");
 $("sheetMenu").onclick=()=>{const t=currentTrack();if(t)songOptions(t)};
 audio.addEventListener("play",updatePlaybackUI);audio.addEventListener("pause",updatePlaybackUI);audio.addEventListener("timeupdate",()=>{updatePlaybackUI();updateLyrics()});
-audio.addEventListener("loadedmetadata",updatePlaybackUI);audio.addEventListener("ended",()=>{if(repeat)audio.currentTime=0,audio.play();else nextTrack()});
+audio.addEventListener("loadedmetadata",updatePlaybackUI);
+audio.addEventListener("error",()=>{
+ const code=audio.error?.code;
+ const messages={1:"Playback was interrupted.",2:"A media network or storage error occurred.",3:"The audio file could not be decoded.",4:"This audio format is not supported by this browser."};
+ if(currentTrackId)notify(messages[code]||"TuneForge encountered an audio playback error.");
+ console.error("TuneForge audio element error:",code,audio.error);
+});
+audio.addEventListener("ended",()=>{if(repeat)audio.currentTime=0,audio.play().catch(err=>{console.error(err);notify("Playback could not restart.")});else nextTrack()});
 audio.volume=.8;
 document.addEventListener("keydown",e=>{if(e.key==="Escape"){closePlayer();$("dialogBackdrop").classList.remove("open")}});
-async function initialize(){try{db=await openDB();await refresh();if(currentTrack())updatePlayer()}catch(e){console.error(e);notify("Could not open music storage. Try Safari or Chrome.")}}
+async function initialize(){
+ try{db=await openDB();await refresh();updatePlaybackUI();}
+ catch(e){console.error(e);notify("Could not open music storage. Your saved library has not been changed.");}
+}
 initialize();
 </script>
 </body>
